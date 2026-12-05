@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { Plus, Edit2, Trash2, Search, MapPin, ChevronLeft, ChevronRight, AlertCircle, ExternalLink, Zap } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useVehicles } from '../../context/VehicleContext';
+import { vehiclesService } from '../../services/vehiclesService';
 import { VehicleEditorView } from './VehicleEditorView';
 import { LuxuryButton } from '../common/LuxuryButton';
 import { useToast } from '../../context/ToastContext';
@@ -43,10 +44,18 @@ export const VehicleManager = () => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleOpenEdit = (vehicle) => {
+  const handleOpenEdit = async (vehicle) => {
     setEditingVehicle(vehicle);
     setViewMode('editor');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    try {
+      const fullVehicle = await vehiclesService.getVehicleById(vehicle.id, { forceRefresh: true });
+      if (fullVehicle) {
+        setEditingVehicle(fullVehicle);
+      }
+    } catch (err) {
+      console.warn('Could not fetch full vehicle gallery for editor:', err);
+    }
   };
 
   const handleSaveVehicle = async (vehicleData) => {

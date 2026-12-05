@@ -44,12 +44,10 @@ export const VehicleDetailPage = () => {
     const loadVehicle = async () => {
       // Chercher d'abord dans le context pour affichage instantané
       const foundInContext = vehicles.find((v) => String(v.id) === String(id));
-      if (foundInContext) {
-        if (isMounted) {
-          setVehicle(foundInContext);
-        }
+      if (foundInContext && isMounted) {
+        setVehicle(foundInContext);
+        setLoading(false);
         if (foundInContext.gallery && foundInContext.gallery.length > 1) {
-          if (isMounted) setLoading(false);
           return;
         }
       }

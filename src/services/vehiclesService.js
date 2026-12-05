@@ -1,7 +1,12 @@
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { initialVehicles, enrichVehicleData } from '../data/vehiclesData';
+import { uploadMultipleImages } from './imageUploadService';
 
 const LOCAL_STORAGE_CACHE_KEY = 'intercars_vehicles_supabase_cache_v2';
+const VEHICLE_LIST_COLUMNS = 'id, created_at, title, brand, model, category, year, mileage, power_hp, engine, transmission, origin_country, delivery_city, certification, warranty, image_url, client_name, client_city, client_review, rating, is_featured';
+
+// Cache mémoire de session pour éviter de re-télécharger les galeries déjà consultées
+const vehicleDetailCache = new Map();
 
 // Nettoyage automatique des anciennes clés conflictuelles
 try {
@@ -104,48 +109,29 @@ const formatDbPayload = (vehicle) => {
 };
 
 export const vehiclesService = {
-  // 1. LIRE TOUS LES VÉHICULES (Supabase = Seule source de vérité)
+  // 1. LIRE TOUS LES VÉHICULES (uniquement la photo principale pour économiser 95% de bande passante)
   async getAllVehicles() {
     if (isSupabaseConfigured()) {
       try {
-        const [vehiclesRes, imagesRes] = await Promise.all([
-          supabase
-            .from('delivered_vehicles')
-            .select('id, created_at, title, brand, model, category, year, mileage, power_hp, engine, transmission, origin_country, delivery_city, certification, warranty, image_url, client_name, client_city, client_review, rating, is_featured')
-            .order('created_at', { ascending: false }),
-          supabase
-            .from('vehicle_images')
-            .select('vehicle_id, image_url, position')
-            .order('position', { ascending: true })
-        ]);
+        const { data, error } = await supabase
+          .from('delivered_vehicles')
+          .select(VEHICLE_LIST_COLUMNS)
+          .order('created_at', { ascending: false });
 
-        if (vehiclesRes.error) {
-          console.error('Supabase fetch error:', vehiclesRes.error);
-          throw vehiclesRes.error;
+        if (error) {
+          console.error('Supabase fetch error:', error);
+          throw error;
         }
 
-        const imagesByVehicle = {};
-        if (imagesRes?.data && Array.isArray(imagesRes.data)) {
-          imagesRes.data.forEach((img) => {
-            if (!imagesByVehicle[img.vehicle_id]) {
-              imagesByVehicle[img.vehicle_id] = [];
-            }
-            imagesByVehicle[img.vehicle_id].push(img.image_url);
-          });
-        }
-
-        if (Array.isArray(vehiclesRes.data)) {
-          const list = vehiclesRes.data.map((item) => {
+        if (Array.isArray(data)) {
+          const list = data.map((item) => {
             const decoded = decodeExtendedData(item);
-            const vehicleGallery = imagesByVehicle[item.id] || [];
-            const finalGallery = vehicleGallery.length > 0 
-              ? vehicleGallery 
-              : (Array.isArray(decoded.gallery) && decoded.gallery.length > 0 ? decoded.gallery : (decoded.image_url ? [decoded.image_url] : []));
-            const mainImg = finalGallery[0] || decoded.image_url || '';
+            const mainImg = decoded.image_url || '';
+            const initialGallery = mainImg ? [mainImg] : [];
 
             return enrichVehicleData({
               ...decoded,
-              gallery: finalGallery,
+              gallery: initialGallery,
               image_url: mainImg,
               category: mapCategoryFromDb(decoded.category, decoded.model)
             });
@@ -179,66 +165,97 @@ export const vehiclesService = {
     return [];
   },
 
-  // 2. LIRE UN VÉHICULE PAR ID
-  async getVehicleById(id) {
+  // 2. LIRE UN VÉHICULE PAR ID (charge la galerie complète uniquement à l'ouverture de la fiche)
+  async getVehicleById(id, { forceRefresh = false } = {}) {
     if (!id) return null;
+    const cacheKey = String(id);
+
+    if (!forceRefresh && vehicleDetailCache.has(cacheKey)) {
+      return vehicleDetailCache.get(cacheKey);
+    }
 
     if (isSupabaseConfigured()) {
       try {
-        const { data, error } = await supabase
-          .from('delivered_vehicles')
-          .select('*')
-          .eq('id', id)
-          .maybeSingle();
+        const [vehicleRes, imagesRes] = await Promise.all([
+          supabase
+            .from('delivered_vehicles')
+            .select(VEHICLE_LIST_COLUMNS)
+            .eq('id', id)
+            .maybeSingle(),
+          supabase
+            .from('vehicle_images')
+            .select('image_url, position')
+            .eq('vehicle_id', id)
+            .order('position', { ascending: true })
+        ]);
 
-        if (!error && data) {
-          const decoded = decodeExtendedData(data);
-          let finalGallery = Array.isArray(decoded.gallery) ? decoded.gallery : [];
+        if (!vehicleRes.error && vehicleRes.data) {
+          const decoded = decodeExtendedData(vehicleRes.data);
+          let finalGallery = [];
 
-          // Charger les images depuis la table dédiée vehicle_images si elle existe
-          try {
-            const { data: imgRows, error: imgErr } = await supabase
-              .from('vehicle_images')
-              .select('image_url, position')
-              .eq('vehicle_id', id)
-              .order('position', { ascending: true });
-
-            if (!imgErr && imgRows && imgRows.length > 0) {
-              finalGallery = imgRows.map((r) => r.image_url);
+          if (!imagesRes.error && Array.isArray(imagesRes.data) && imagesRes.data.length > 0) {
+            finalGallery = imagesRes.data.map((r) => r.image_url).filter(Boolean);
+          } else {
+            // Fallback sur la colonne legacy gallery si vehicle_images est vide
+            try {
+              const { data: legacyRow } = await supabase
+                .from('delivered_vehicles')
+                .select('gallery')
+                .eq('id', id)
+                .maybeSingle();
+              if (legacyRow && Array.isArray(legacyRow.gallery) && legacyRow.gallery.length > 0) {
+                finalGallery = legacyRow.gallery.filter(Boolean);
+              }
+            } catch {
+              // Ignorer
             }
-          } catch {
-            // Ignorer si la table n'est pas encore créée
           }
 
-          return enrichVehicleData({
+          if (finalGallery.length === 0 && decoded.image_url) {
+            finalGallery = [decoded.image_url];
+          }
+
+          const enriched = enrichVehicleData({
             ...decoded,
             gallery: finalGallery,
             image_url: finalGallery[0] || decoded.image_url || '',
             category: mapCategoryFromDb(decoded.category, decoded.model)
           });
+
+          vehicleDetailCache.set(cacheKey, enriched);
+          return enriched;
         }
       } catch (err) {
         console.warn('Supabase getVehicleById error:', err);
       }
     }
 
-    // Fallback dans la liste complète
+    // Fallback dans la liste complète / cache local
     const all = await this.getAllVehicles();
-    return all.find((v) => String(v.id) === String(id)) || null;
+    return all.find((v) => String(v.id) === cacheKey) || null;
   },
 
-  // 3. AJOUTER UN VÉHICULE (INSERT DIRECT DANS SUPABASE + TABLE VEHICLE_IMAGES)
+  // 3. AJOUTER UN VÉHICULE (UPLOAD STORAGE + INSERT DANS SUPABASE + TABLE VEHICLE_IMAGES)
   async addVehicle(vehicleData) {
     if (!isSupabaseConfigured()) {
       throw new Error('Base de données Supabase non configurée.');
     }
 
-    const payload = formatDbPayload(vehicleData);
+    const rawGallery = Array.isArray(vehicleData.gallery) ? vehicleData.gallery : [];
+    const uploadedGallery = rawGallery.length > 0
+      ? await uploadMultipleImages(rawGallery, `new_${Date.now()}`)
+      : [];
+
+    const payload = formatDbPayload({
+      ...vehicleData,
+      gallery: uploadedGallery,
+      image_url: uploadedGallery[0] || vehicleData.image_url || ''
+    });
 
     const { data, error } = await supabase
       .from('delivered_vehicles')
       .insert([payload])
-      .select()
+      .select(VEHICLE_LIST_COLUMNS)
       .single();
 
     if (error) {
@@ -247,7 +264,7 @@ export const vehiclesService = {
     }
 
     const createdId = data.id;
-    const gallery = Array.isArray(vehicleData.gallery) ? vehicleData.gallery : [];
+    const gallery = uploadedGallery;
 
     // Insérer les photos dans la table dédiée vehicle_images si elle existe
     if (gallery.length > 0) {
@@ -266,10 +283,11 @@ export const vehiclesService = {
     const decoded = decodeExtendedData(data);
     const createdVehicle = enrichVehicleData({
       ...decoded,
-      gallery: gallery.length > 0 ? gallery : (decoded.gallery || []),
+      gallery: gallery.length > 0 ? gallery : (decoded.image_url ? [decoded.image_url] : []),
       category: mapCategoryFromDb(decoded.category, decoded.model)
     });
 
+    vehicleDetailCache.set(String(createdId), createdVehicle);
     return createdVehicle;
   },
 
@@ -280,9 +298,16 @@ export const vehiclesService = {
     }
 
     const existing = await this.getVehicleById(id);
+    const rawGallery = Array.isArray(updates.gallery) ? updates.gallery : (existing?.gallery || []);
+    const uploadedGallery = rawGallery.length > 0
+      ? await uploadMultipleImages(rawGallery, id)
+      : [];
+
     const merged = {
       ...existing,
       ...updates,
+      gallery: uploadedGallery,
+      image_url: uploadedGallery[0] || updates.image_url || existing?.image_url || '',
       id
     };
 
@@ -292,7 +317,7 @@ export const vehiclesService = {
       .from('delivered_vehicles')
       .update(payload)
       .eq('id', id)
-      .select()
+      .select(VEHICLE_LIST_COLUMNS)
       .single();
 
     if (error) {
@@ -300,7 +325,7 @@ export const vehiclesService = {
       throw new Error(error.message || "Erreur lors de la mise à jour dans la base de données.");
     }
 
-    const gallery = Array.isArray(updates.gallery) ? updates.gallery : (existing?.gallery || []);
+    const gallery = uploadedGallery;
 
     // Mettre à jour la table vehicle_images si des photos sont fournies
     if (Array.isArray(updates.gallery)) {
@@ -320,16 +345,21 @@ export const vehiclesService = {
     }
 
     const decoded = decodeExtendedData(data);
-    return enrichVehicleData({
+    const updatedVehicle = enrichVehicleData({
       ...decoded,
       gallery,
       category: mapCategoryFromDb(decoded.category, decoded.model)
     });
+
+    vehicleDetailCache.set(String(id), updatedVehicle);
+    return updatedVehicle;
   },
 
   // 5. SUPPRIMER UN VÉHICULE (DELETE STRICT PAR ID DANS SUPABASE)
   async deleteVehicle(id) {
     if (!id) return true;
+
+    vehicleDetailCache.delete(String(id));
 
     if (isSupabaseConfigured()) {
       const { error } = await supabase
