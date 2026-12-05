@@ -96,9 +96,19 @@ CREATE TABLE public.site_settings (
     business_hours TEXT DEFAULT 'Du Lundi au Samedi : 08h30 - 19h30'
 );
 
+-- 6. TABLE DES IMAGES DE GALERIE PAR VÉHICULE (URLs Cloudinary)
+CREATE TABLE IF NOT EXISTS public.vehicle_images (
+    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
+    vehicle_id UUID NOT NULL REFERENCES public.delivered_vehicles(id) ON DELETE CASCADE,
+    image_url TEXT NOT NULL,
+    position INTEGER DEFAULT 0
+);
+
 -- Activer Row Level Security (RLS)
 ALTER TABLE public.leads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.delivered_vehicles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vehicle_images ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.visitors_analytics ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.testimonials ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.site_settings ENABLE ROW LEVEL SECURITY;
@@ -106,6 +116,7 @@ ALTER TABLE public.site_settings ENABLE ROW LEVEL SECURITY;
 -- Politiques de sécurité universelles
 CREATE POLICY "Acces total leads" ON public.leads FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "Acces total vehicules" ON public.delivered_vehicles FOR ALL USING (true) WITH CHECK (true);
+CREATE POLICY "Acces total vehicle_images" ON public.vehicle_images FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "Acces total analytics" ON public.visitors_analytics FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "Acces total testimonials" ON public.testimonials FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "Acces total settings" ON public.site_settings FOR ALL USING (true) WITH CHECK (true);
